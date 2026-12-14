@@ -1,0 +1,94 @@
+name: Szukaj TPMS
+on: workflow_dispatch
+jobs:
+  szukaj:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - name: Przeszukaj baze
+        run: |
+          ls -l catalog
+          pip install zstandard
+          cat > szukaj.py <<'EOF'
+          import json, re, sqlite3, zlib, os
+
+          def unpack(b):
+              if b[:4] == b'\x28\xb5\x2f\xfd':
+                  import zstandard
+                  return zstandard.ZstdDecompressor().decompress(b, max_output_size=64 << 20)
+              return zlib.decompress(b)
+
+          def load(b):
+              try:
+                  return json.loads(unpack(bytes(b)))
+              except Exception as e:
+                  return {"__blad__": str(e)}
+
+          db = sqlite3.connect("catalog/catalog.sqlite")
+          os.makedirs("wynik", exist_ok=True)
+          def save(name, obj):
+              with open("wynik/" + name, "w") as f:
+                  json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+
+          want = re.compile(r"tire|tyre|tpms|tire.?pressure|main body", re.I)
+          ecus = [dict(zip(("region", "category_id", "key", "name", "database_name", "generation", "support_mode", "member"), r))
+                  for r in db.execute("select region,category_id,key,name,database_name,generation,support_mode,catalog_member from ecus")]
+          hit = [e for e in ecus if want.search(" ".join(str(e[k]) for k in ("key", "name", "database_name")))]
+          # Europa wystarczy; inne regiony tylko gdy w EU nic nie ma
+          eu = [e for e in hit if e["region"] == "EU"] or hit
+          save("sterowniki.json", hit)
+          cats = {str(e["category_id"]) for e in eu}
+          print("Znalezione sterowniki:", [(e["region"], e["category_id"], e["name"], e["generation"]) for e in eu])
+
+          docs = {i: m for i, m in db.execute("select id,member from source_documents")}
+          pointers = dict(db.execute("select id,pointer from source_pointers"))
+          save("dokumenty.json", sorted(docs.values()))
+
+          members = {e["member"] for e in eu if e["member"]}
+          for doc_id, member in docs.items():
+              if member in members:
+                  out = {"member": member, "main": load(db.execute("select data from source_documents where id=?", (doc_id,)).fetchone()[0]), "parts": {}}
+                  for pid, data in db.execute("select pointer_id,data from source_document_parts where document_id=?", (doc_id,)):
+                      out["parts"][pointers.get(pid, str(pid))] = load(data)
+                  save("sterownik_%d.json" % doc_id, out)
+
+          # Trasy (adresy), sesje i ustawienia komunikacji z indeksow
+          sections = ("routes", "session_control", "commsets", "selected_categories")
+          cat_key = re.compile(r"(^|[/:_])(%s)([/:_]|$)" % "|".join(cats or ["brak"]))
+          found = {}
+          def walk(node, path):
+              if isinstance(node, dict):
+                  for k, v in node.items():
+                      p = path + "/" + str(k)
+                      inside = any("/" + s + "/" in p for s in sections)
+                      if inside and ("/commsets/" in p or cat_key.search(p)):
+                          found[p] = v
+                      else:
+                          walk(v, p)
+              elif isinstance(node, list):
+                  for i, v in enumerate(node):
+                      walk(v, path + "/" + str(i))
+
+          for doc_id, member in docs.items():
+              if member in members or not re.search(r"index|region|route|session|comm", member, re.I):
+                  continue
+              walk(load(db.execute("select data from source_documents where id=?", (doc_id,)).fetchone()[0]), member)
+              for pid, data in db.execute("select pointer_id,data from source_document_parts where document_id=?", (doc_id,)):
+                  ptr = pointers.get(pid, "")
+                  if any(s in ptr for s in sections):
+                      value = load(data)
+                      if "commsets" in ptr or cat_key.search(ptr):
+                          found[member + ptr] = value
+                      else:
+                          walk(value, member + ptr)
+          save("trasy_i_sesje.json", found)
+          print("Trasy/sesje:", len(found))
+          EOF
+          python3 szukaj.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tpms-wynik
+          path: wynik
+          
