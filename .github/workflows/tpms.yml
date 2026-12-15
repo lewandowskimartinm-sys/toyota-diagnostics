@@ -46,45 +46,14 @@ jobs:
               rows = [[value_of(v) if c in refs and v is not None else v for c, v in zip(cols, row)] for row in cur]
               return {"cols": cols, "rows": rows}
 
-          # Trasy CAN, pojazdy, ramki polecen i ustawienia do personalizacji (kodowania)
-          wanted = re.compile(r"vehicle|route|install|customize|operation_frame|operation_base|operation_encod|operation_mask|session|ecu_catalog_bindings|response_def|legacy_operation_program")
-          skipped = []
+          # Bajty polecen (operation_wire_frames) oraz plany zapisu ustawien
           for t in tables:
-              if wanted.search(t):
-                  if counts[t] > 40000:
-                      skipped.append([t, counts[t]])
-                  else:
-                      save("t_%s.json" % t, dump(t))
-          save("pominiete.json", skipped)
-
-          # Zawartosc sterownikow: TPMS (42, 203, 452, 6038) i Main Body (123, 449) dla Europy
-          cats = (42, 203, 452, 6038, 123, 449)
-          for cat in cats:
-              row = db.execute("select catalog_member from ecus where region='EU' and category_id=?", (cat,)).fetchone()
-              if not row or not row[0]:
-                  continue
-              doc = db.execute("select id from source_documents where member=?", (row[0],)).fetchone()
-              if not doc:
-                  continue
-              bind = db.execute("select definition_id from ecu_catalog_bindings where document_id=?", (doc[0],)).fetchone()
-              if not bind:
-                  continue
-              data = db.execute("select data from ecu_catalog_definitions where id=?", (bind[0],)).fetchone()[0]
-              with open("wynik/ecu_%d.json" % cat, "wb") as f:
-                  f.write(unpack(data))
-              parts = {}
-              for pointer, blob in db.execute("select p.pointer,d.data from source_document_parts d join source_pointers p on p.id=d.pointer_id where d.document_id=?", (doc[0],)):
-                  try:
-                      parts[pointer] = json.loads(unpack(blob))
-                  except Exception as e:
-                      parts[pointer] = str(e)
-              if parts:
-                  save("ecu_%d_czesci.json" % cat, parts)
-              print("sterownik", cat, "OK")
-          save("teksty.json", text)
+              if re.match(r"(operation_|plan_|legacy_dynamic)", t) and counts[t] <= 20000:
+                  save("t_%s.json" % t, dump(t))
+          print("OK")
           EOF
           python3 szukaj.py
       - uses: actions/upload-artifact@v4
         with:
-          name: tpms-wynik-2
+          name: tpms-wynik-3
           path: wynik
