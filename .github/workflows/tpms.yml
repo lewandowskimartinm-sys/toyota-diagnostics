@@ -12,7 +12,7 @@ jobs:
           ls -l catalog
           pip install zstandard
           cat > szukaj.py <<'EOF'
-          import json, re, sqlite3, zlib, os
+          import json, sqlite3, zlib, os
 
           def unpack(b):
               b = bytes(b)
@@ -22,38 +22,74 @@ jobs:
               return zlib.decompress(b)
 
           db = sqlite3.connect("catalog/catalog.sqlite")
+          q = lambda sql, *a: db.execute(sql, a).fetchall()
+          def text(i):
+              r = q("select value from text_values where id=?", i)
+              return r[0][0] if r else None
+
+          region = q("select id from search_regions where name='EU'")
+          region = region[0][0] if region else 1
+
+          # Wszystkie odmiany Corolla/Auris w Europie i sterowniki, ktore moga w nich byc
+          vehicles = [(i, t, text(n)) for i, t, n in q("select id,vehicle_type,name_id from vehicle_definitions where region_id=?", region)]
+          vehicles = [v for v in vehicles if v[2] and "AURIS" in v[2].upper()]
+          usage = {}  # (category, route_selector) -> typy pojazdow
+          for vid, vtype, _ in vehicles:
+              for (install,) in q("select install_set_id from vehicle_install_references where vehicle_id=?", vid):
+                  for (definition,) in q("select definition_id from install_set_owners where region_id=? and install_set_id=?", region, install):
+                      for cat, selector in q("select c.category_id,c.route_selector from install_set_members m "
+                                             "join vehicle_connections c on c.id=m.connection_id where m.definition_id=?", definition):
+                          usage.setdefault((cat, selector), set()).add(vtype)
+          print("pojazdy:", len(vehicles), "sterowniki:", len(usage))
+
+          frames = {}
+          def frame(i):
+              r = q("select w.send,w.check_bytes,f.session_id from operation_frames f "
+                    "join operation_wire_frames w on w.id=f.wire_id where f.id=?", i)
+              if not r:
+                  return None
+              send, check, session = r[0]
+              return [bytes(send).hex(), bytes(check).hex(), text(session)]
+
+          def refs(node, out):
+              if isinstance(node, dict):
+                  if "$operation_frame" in node:
+                      x = frame(node["$operation_frame"])
+                      if x: out.append(x)
+                  else:
+                      for v in node.values(): refs(v, out)
+              elif isinstance(node, list):
+                  for v in node: refs(v, out)
+              return out
+
+          result = []
+          for (cat, selector), types in sorted(usage.items()):
+              e = q("select name,key,generation,catalog_member,database_name from ecus where region='EU' and category_id=?", cat)
+              name, key, gen, member, database = e[0] if e else (None, None, None, None, None)
+              item = {"category": cat, "name": name, "key": key, "generation": gen, "database": database,
+                      "route_selector": selector, "vehicle_types": sorted(types)}
+              route = q("select d.physical_request_address,d.address_extension,d.physical_response_address,d.request_address,d.protocol_info_id "
+                        "from vehicle_route_owners o join vehicle_route_definitions d on d.id=o.definition_id "
+                        "where o.region_id=? and o.category_id=? and o.route_selector=?", region, cat, selector)
+              if route:
+                  item["route"] = dict(zip(("request", "extension", "response", "raw_request", "protocol"), route[0]))
+              doc = q("select id from source_documents where member=?", member) if member else []
+              bind = q("select definition_id from ecu_catalog_bindings where document_id=?", doc[0][0]) if doc else []
+              if bind:
+                  body = json.loads(unpack(q("select data from ecu_catalog_definitions where id=?", bind[0][0])[0][0]))
+                  item["commands"] = {c.get("kind"): refs(c.get("requests", []), []) for c in body.get("commands", [])
+                                      if str(c.get("kind")).startswith("dtc")}
+                  item["selectors"] = {s.get("selector"): refs(s.get("frames", []), []) for s in body.get("selectors", [])
+                                       if s.get("selector") in ("0x1", "0x4", "0x5", "0x7", "0x8", "0xA", "0xB", "0xCD", "0xD1", "0xD2")}
+              result.append(item)
+
           os.makedirs("wynik", exist_ok=True)
-
-          def save(name, obj):
-              with open("wynik/" + name, "w") as f:
-                  json.dump(obj, f, ensure_ascii=False, separators=(",", ":"), default=lambda v: v.hex())
-
-          tables = [r[0] for r in db.execute("select name from sqlite_master where type='table'")]
-          counts = {t: db.execute('select count(*) from "%s"' % t).fetchone()[0] for t in tables}
-          save("tabele.json", {t: [counts[t], [c[1] for c in db.execute('pragma table_info("%s")' % t)]] for t in tables})
-
-          text = {}
-          def value_of(i):
-              if i not in text:
-                  row = db.execute("select value from text_values where id=?", (i,)).fetchone()
-                  text[i] = row[0] if row else i
-              return text[i]
-
-          def dump(table, where="", args=()):
-              cur = db.execute('select * from "%s" %s' % (table, where), args)
-              cols = [c[0] for c in cur.description]
-              refs = {r[3] for r in db.execute('pragma foreign_key_list("%s")' % table) if r[2] == "text_values"}
-              rows = [[value_of(v) if c in refs and v is not None else v for c, v in zip(cols, row)] for row in cur]
-              return {"cols": cols, "rows": rows}
-
-          # Bajty polecen (operation_wire_frames) oraz plany zapisu ustawien
-          for t in tables:
-              if re.match(r"(operation_|plan_|legacy_dynamic)", t) and counts[t] <= 20000:
-                  save("t_%s.json" % t, dump(t))
-          print("OK")
+          with open("wynik/auris.json", "w") as f:
+              json.dump(result, f, ensure_ascii=False, separators=(",", ":"))
+          print("zapisano", len(result))
           EOF
           python3 szukaj.py
       - uses: actions/upload-artifact@v4
         with:
-          name: tpms-wynik-3
+          name: tpms-wynik-4
           path: wynik
