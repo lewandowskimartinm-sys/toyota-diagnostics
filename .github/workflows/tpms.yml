@@ -1,5 +1,5 @@
 name: Szukaj TPMS
-on: workflow_dispatch
+on: [push, workflow_dispatch]
 jobs:
   szukaj:
     runs-on: ubuntu-latest
